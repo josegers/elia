@@ -1,0 +1,44 @@
+@inherits LayoutComponentBase
+
+<div class="app-shell">
+    <aside class="sidebar">
+        <div class="sidebar-brand">
+            <h1>ELIA B2B DESK</h1>
+            <span>Belgium Offtake Nominations</span>
+        </div>
+
+        <nav class="nav-links">
+            <NavLink class="nav-item" href="" Match="NavLinkMatch.All">
+                <span>Portfolio &amp; 14-Day Matrix</span>
+            </NavLink>
+            <NavLink class="nav-item" href="import">
+                <span>Import File (CSV / XLSX / XML)</span>
+            </NavLink>
+            <NavLink class="nav-item" href="audit">
+                <span>B2B XML Audit Trail</span>
+            </NavLink>
+            <NavLink class="nav-item" href="settings">
+                <span>BRP Settings &amp; API Keys</span>
+            </NavLink>
+        </nav>
+
+        <div class="sidebar-footer">
+            <AuthorizeView>
+                <Authorized>
+                    <div style="margin-bottom:6px;">Signed in: <strong style="color:#fff;">@context.User.Identity?.Name</strong></div>
+                    <a href="/auth/logout">Sign Out</a>
+                </Authorized>
+                <NotAuthorized>
+                    <a href="/login">Operator Sign In</a>
+                </NotAuthorized>
+            </AuthorizeView>
+        </div>
+    </aside>
+
+    <div class="main-area">
+        <LiveCommandHeader @rendermode="InteractiveServer" />
+        <main class="page-content">
+            @Body
+        </main>
+    </div>
+</div>

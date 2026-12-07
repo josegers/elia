@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.*" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.*" />
+    <PackageReference Include="xunit" Version="2.9.*" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.*">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\EliaNomination.Web\EliaNomination.Web.csproj" />
+    <ProjectReference Include="..\..\src\EliaNomination.Infrastructure\EliaNomination.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\EliaNomination.Application\EliaNomination.Application.csproj" />
+    <ProjectReference Include="..\..\src\EliaNomination.Domain\EliaNomination.Domain.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\schemas\elia\**\*.xsd" Link="schemas\elia\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,427 @@
+@page "/schedules/{ScheduleId:guid}"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@inject IServiceScopeFactory ScopeFactory
+@inject Microsoft.Extensions.Options.IOptions<EliaB2BOptions> B2BOptions
+@inject EliaNomination.Infrastructure.EliaB2B.MockEliaB2BProcessor MockEliaProcessor
+
+@if (_schedule is null || _selectedRevision is null)
+{
+    <div class="card">Loading schedule workbench...</div>
+}
+else
+{
+    <div class="page-header">
+        <div>
+            <div style="font-size:12px; color:#64748b; margin-bottom:2px;">
+                <a href="/" style="color:#0284c7; text-decoration:none;">&larr; Portfolio Matrix</a>
+                &bull; Access Point: <strong class="mono">@_schedule.AccessPoint?.Ean18Code</strong> (@_schedule.AccessPoint?.Name)
+            </div>
+            <h2>
+                Offtake Schedule: @_schedule.DeliveryDate.ToString("yyyy-MM-dd")
+                <span class="badge @GetBadgeClass(_schedule.Status)" style="vertical-align:middle; margin-left:8px;">
+                    @_schedule.Status (v@_schedule.CurrentRevisionNumber)
+                </span>
+            </h2>
+        </div>
+
+        <div style="display:flex; flex-wrap:wrap; gap:8px;">
+            <a class="btn btn-outline" href="/downloads/schedules/@_schedule.Id/b2c-csv?rev=@_selectedRevision.RevisionNumber" target="_blank">
+                Export B2C Fallback CSV
+            </a>
+            <a class="btn btn-outline" href="/downloads/schedules/@_schedule.Id/b2b-xml?rev=@_selectedRevision.RevisionNumber" target="_blank">
+                Download CIM XML
+            </a>
+            <button class="btn btn-outline" disabled="@_isBusy" @onclick="TogglePauseAutoSubmitAsync">
+                @(_schedule.IsAutoSubmitPaused ? "Resume Auto-Submit" : "Pause Auto-Submit")
+            </button>
+            @if (B2BOptions.Value.Environment == B2BEnvironment.Mock)
+            {
+                <button class="btn btn-outline" style="border-color:#fca5a5; color:#b91c1c;"
+                        disabled="@_isBusy" @onclick="SimulateEliaNackAsync"
+                        title="Injects a simulated Elia B2B NACK rejection to test live SignalR alerting">
+                    Test Elia NACK
+                </button>
+            }
+            <button class="btn btn-success" disabled="@_isBusy" @onclick="ApproveAndSubmitCurrentAsync">
+                Approve &amp; Submit v@_schedule.CurrentRevisionNumber to Elia B2B
+            </button>
+        </div>
+    </div>
+
+    @if (!string.IsNullOrWhiteSpace(_bannerText))
+    {
+        <div class="live-alert-banner @(_bannerIsError ? "critical" : "info")" style="margin-bottom:16px;">
+            <span>@_bannerText</span>
+            <button class="btn btn-outline btn-sm" @onclick="() => _bannerText = null">Dismiss</button>
+        </div>
+    }
+
+    @if (!string.IsNullOrWhiteSpace(_selectedRevision.ValidationWarnings))
+    {
+        <div class="live-alert-banner warning" style="margin-bottom:16px;">
+            <div>
+                <strong>Pre-Submission Safety Check Warning</strong>
+                <div style="font-size:12px;">@_selectedRevision.ValidationWarnings</div>
+            </div>
+        </div>
+    }
+
+    <div class="kpi-grid">
+        <div class="card">
+            <div class="kpi-label">CIM Document mRID</div>
+            <div class="kpi-value mono" style="font-size:16px;">@_selectedRevision.DocumentMrid</div>
+            <div class="kpi-sub">Timeframe: <strong>@_selectedRevision.Timeframe</strong> &bull; UTC: @_cimInterval</div>
+        </div>
+        <div class="card">
+            <div class="kpi-label">Nominated Energy (0.1 MW)</div>
+            <div class="kpi-value">@_editableTotalMwh.ToString("F2") MWh</div>
+            <div class="kpi-sub">Raw Purchased: @_selectedRevision.RawTotalPurchasedMwh.ToString("F2") MWh (diff @((_editableTotalMwh - _selectedRevision.RawTotalPurchasedMwh).ToString("+0.000;-0.000;0.000")) MWh)</div>
+        </div>
+        <div class="card">
+            <div class="kpi-label">Peak Offtake Power</div>
+            <div class="kpi-value">@_editablePeakMw.ToString("F1") MW</div>
+            <div class="kpi-sub">@_editableQuarters.Count Quarter-Hours (PT15M)</div>
+        </div>
+        <div class="card">
+            <div class="kpi-label">Elia B2B Status</div>
+            <div class="kpi-value" style="font-size:16px;">@(_selectedRevision.EliaReasonCode ?? "Not Sent Yet")</div>
+            <div class="kpi-sub">@(_selectedRevision.EliaReasonText ?? "Pending transmission")</div>
+        </div>
+    </div>
+
+    <!-- Visual SVG Load Curve Chart -->
+    <div class="card" style="margin-bottom:18px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <h3 style="margin:0; font-size:15px;">Quarter-Hourly Offtake Profile (MW)</h3>
+            <div style="font-size:12px; color:#64748b;">
+                <span style="display:inline-block; width:12px; height:12px; background:#0284c7; border-radius:2px; vertical-align:middle;"></span> Active 0.1 MW Curve
+                &nbsp;&nbsp;
+                <span style="display:inline-block; width:12px; height:12px; background:#94a3b8; border-radius:2px; vertical-align:middle;"></span> Intraday Gate-Locked Quarter
+            </div>
+        </div>
+
+        @{
+            decimal maxChartMw = Math.Max(10m, _editableQuarters.Count > 0 ? _editableQuarters.Max(q => Math.Max(q.EditableMw, q.RawMw)) * 1.15m : 50m);
+            int count = Math.Max(1, _editableQuarters.Count);
+            double barSlotWidth = 960.0 / count;
+            double barWidth = Math.Max(3.0, barSlotWidth - 2.0);
+        }
+        <svg viewBox="0 0 1000 210" style="width:100%; height:200px; background:#f8fafc; border-radius:6px; border:1px solid #e2e8f0;">
+            <!-- Horizontal grid lines -->
+            <line x1="32" y1="20" x2="992" y2="20" stroke="#e2e8f0" stroke-dasharray="3,3" />
+            <line x1="32" y1="95" x2="992" y2="95" stroke="#e2e8f0" stroke-dasharray="3,3" />
+            <line x1="32" y1="175" x2="992" y2="175" stroke="#cbd5e1" />
+
+            @((MarkupString)$"<text x=\"4\" y=\"24\" font-size=\"10\" fill=\"#64748b\">{maxChartMw:F0}</text>")
+            @((MarkupString)$"<text x=\"4\" y=\"99\" font-size=\"10\" fill=\"#64748b\">{(maxChartMw / 2m):F0}</text>")
+            @((MarkupString)"<text x=\"4\" y=\"178\" font-size=\"10\" fill=\"#64748b\">0</text>")
+
+            @for (int i = 0; i < _editableQuarters.Count; i++)
+            {
+                var q = _editableQuarters[i];
+                double h = (double)(q.EditableMw / maxChartMw) * 155.0;
+                double y = 175.0 - h;
+                double x = 34.0 + i * barSlotWidth;
+                string fill = q.IsLocked ? "#94a3b8" : "#0284c7";
+
+                <rect x="@x.ToString("F2", CultureInfo.InvariantCulture)"
+                      y="@y.ToString("F2", CultureInfo.InvariantCulture)"
+                      width="@barWidth.ToString("F2", CultureInfo.InvariantCulture)"
+                      height="@Math.Max(1.0, h).ToString("F2", CultureInfo.InvariantCulture)"
+                      fill="@fill">
+                    <title>Q@(q.Position) (@q.LocalLabel): @q.EditableMw.ToString("F1") MW (Raw: @q.RawMw.ToString("F2") MW)</title>
+                </rect>
+
+                @if (i % 12 == 0)
+                {
+                    string tickLabel = q.LocalLabel.Split(' ')[0];
+                    @((MarkupString)$"<text x=\"{x.ToString("F1", CultureInfo.InvariantCulture)}\" y=\"195\" font-size=\"10\" fill=\"#475569\">{tickLabel}</text>")
+                }
+            }
+        </svg>
+    </div>
+
+    <!-- Interactive Override Editor & Bulk Tools -->
+    <div class="card" style="margin-bottom:18px;">
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:14px;">
+            <div>
+                <h3 style="margin:0; font-size:15px;">Manual Override &amp; Quarter-Hourly Editor (0.1 MW Steps)</h3>
+                <div style="font-size:12px; color:#64748b;">
+                    Editing creates a new immutable revision (v@(_schedule.CurrentRevisionNumber + 1)). Locked Intraday quarters are automatically preserved.
+                </div>
+            </div>
+
+            <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+                <input type="number" step="0.1" min="0" class="form-control" style="width:95px;" @bind="_flatFillMw" placeholder="Flat MW" />
+                <button class="btn btn-outline btn-sm" @onclick="ApplyFlatFill">Set Flat MW</button>
+                <button class="btn btn-outline btn-sm" @onclick="() => ScaleUnlocked(1.05m)">+5%</button>
+                <button class="btn btn-outline btn-sm" @onclick="() => ScaleUnlocked(0.95m)">-5%</button>
+                <button class="btn btn-primary btn-sm" disabled="@_isBusy" @onclick="() => SaveOverrideAsync(false)">
+                    Save as New Revision (v@(_schedule.CurrentRevisionNumber + 1))
+                </button>
+                <button class="btn btn-success btn-sm" disabled="@_isBusy" @onclick="() => SaveOverrideAsync(true)">
+                    Save &amp; Submit B2B Now
+                </button>
+            </div>
+        </div>
+
+        <div class="quarter-grid">
+            @foreach (var q in _editableQuarters)
+            {
+                <div class="quarter-cell @(q.IsLocked ? "locked" : "")">
+                    <div>
+                        <div style="font-weight:700; font-size:12px;">Q@(q.Position)</div>
+                        <div class="mono" style="font-size:11px; color:#64748b;">@q.LocalLabel</div>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:4px;">
+                        <input type="number"
+                               step="0.1"
+                               min="0"
+                               disabled="@q.IsLocked"
+                               value="@q.EditableMw.ToString("0.0", CultureInfo.InvariantCulture)"
+                               @onchange="e => OnQuarterValueChanged(q, e.Value?.ToString())" />
+                        <span style="font-size:11px; color:#64748b;">MW</span>
+                    </div>
+                </div>
+            }
+        </div>
+    </div>
+
+    <!-- Revision History -->
+    <div class="card">
+        <h3 style="margin:0 0 12px 0; font-size:15px;">Schedule Revision History</h3>
+        <table class="data-table">
+            <thead>
+                <tr>
+                    <th>Rev</th>
+                    <th>Document mRID</th>
+                    <th>Timeframe</th>
+                    <th>Status</th>
+                    <th>Nominated MWh</th>
+                    <th>Source / Actor</th>
+                    <th>Created (UTC)</th>
+                    <th>Elia ACK / NACK</th>
+                    <th>Inspect</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var rev in _schedule.Revisions.OrderByDescending(r => r.RevisionNumber))
+                {
+                    <tr style="@(rev.Id == _selectedRevision.Id ? "background:#f0f9ff;" : "")">
+                        <td class="mono"><strong>v@(rev.RevisionNumber)</strong></td>
+                        <td class="mono">@rev.DocumentMrid</td>
+                        <td>@rev.Timeframe</td>
+                        <td><span class="badge @GetBadgeClass(rev.Status)">@rev.Status</span></td>
+                        <td class="mono">@rev.NominatedTotalMwh.ToString("F2") MWh</td>
+                        <td>@rev.SourceDescription (@rev.CreatedBy)</td>
+                        <td class="mono">@rev.CreatedAtUtc.ToString("yyyy-MM-dd HH:mm:ss")</td>
+                        <td style="font-size:12px;">@(rev.EliaReasonCode is null ? "-" : $"[{rev.EliaReasonCode}] {rev.EliaReasonText}")</td>
+                        <td>
+                            <button class="btn btn-outline btn-sm" @onclick="() => SelectRevision(rev)">Load Curve</button>
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    </div>
+}
+
+@code {
+    [Parameter]
+    public Guid ScheduleId { get; set; }
+
+    private sealed class EditableQuarterRow
+    {
+        public int Position { get; init; }
+        public string LocalLabel { get; init; } = "";
+        public decimal RawMw { get; init; }
+        public decimal EditableMw { get; set; }
+        public bool IsLocked { get; init; }
+    }
+
+    private OfftakeSchedule? _schedule;
+    private OfftakeScheduleRevision? _selectedRevision;
+    private List<EditableQuarterRow> _editableQuarters = [];
+    private string _cimInterval = "";
+    private decimal _flatFillMw = 25.0m;
+    private bool _isBusy;
+    private string? _bannerText;
+    private bool _bannerIsError;
+
+    private decimal _editableTotalMwh => Math.Round(_editableQuarters.Sum(q => q.EditableMw) * 0.25m, 3);
+    private decimal _editablePeakMw => _editableQuarters.Count == 0 ? 0m : _editableQuarters.Max(q => q.EditableMw);
+
+    protected override async Task OnParametersSetAsync()
+    {
+        await ReloadScheduleAsync();
+    }
+
+    private async Task ReloadScheduleAsync()
+    {
+        using var scope = ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+
+        _schedule = await db.OfftakeSchedules
+            .AsNoTracking()
+            .Include(s => s.AccessPoint)
+            .Include(s => s.Revisions)
+            .ThenInclude(r => r.Points)
+            .FirstOrDefaultAsync(s => s.Id == ScheduleId);
+
+        if (_schedule is not null)
+        {
+            _cimInterval = DeliveryDayCalendar.GetDeliveryWindow(_schedule.DeliveryDate).CimTimeInterval;
+            var current = _schedule.GetCurrentRevision();
+            if (current is not null)
+            {
+                SelectRevision(current);
+            }
+        }
+    }
+
+    private void SelectRevision(OfftakeScheduleRevision rev)
+    {
+        _selectedRevision = rev;
+        _editableQuarters = rev.Points
+            .OrderBy(p => p.Position)
+            .Select(p => new EditableQuarterRow
+            {
+                Position = p.Position,
+                LocalLabel = p.LocalLabel,
+                RawMw = p.RawPurchasedMw,
+                EditableMw = p.NominatedMw,
+                IsLocked = p.IsLockedIntraday
+            })
+            .ToList();
+    }
+
+    private void OnQuarterValueChanged(EditableQuarterRow row, string? rawVal)
+    {
+        if (row.IsLocked || string.IsNullOrWhiteSpace(rawVal)) return;
+        string clean = rawVal.Replace(',', '.');
+        if (decimal.TryParse(clean, NumberStyles.Number, CultureInfo.InvariantCulture, out var parsed) && parsed >= 0m)
+        {
+            row.EditableMw = Math.Round(parsed, 1, MidpointRounding.AwayFromZero);
+        }
+    }
+
+    private void ApplyFlatFill()
+    {
+        decimal rounded = Math.Max(0m, Math.Round(_flatFillMw, 1, MidpointRounding.AwayFromZero));
+        foreach (var q in _editableQuarters.Where(q => !q.IsLocked))
+        {
+            q.EditableMw = rounded;
+        }
+    }
+
+    private void ScaleUnlocked(decimal factor)
+    {
+        foreach (var q in _editableQuarters.Where(q => !q.IsLocked))
+        {
+            q.EditableMw = Math.Max(0m, Math.Round(q.EditableMw * factor, 1, MidpointRounding.AwayFromZero));
+        }
+    }
+
+    private async Task SaveOverrideAsync(bool approveAndSubmitNow)
+    {
+        if (_schedule is null) return;
+        _isBusy = true;
+        try
+        {
+            using var scope = ScopeFactory.CreateScope();
+            var orchestrator = scope.ServiceProvider.GetRequiredService<INominationOrchestrator>();
+            var values = _editableQuarters.OrderBy(q => q.Position).Select(q => q.EditableMw).ToList();
+
+            var res = await orchestrator.SaveManualOverrideAsync(
+                _schedule.Id,
+                values,
+                "operator-ui",
+                approveAndSubmitNow);
+
+            _bannerIsError = res.Status is ScheduleStatus.RejectedNack or ScheduleStatus.TransmissionError;
+            _bannerText = approveAndSubmitNow
+                ? $"Saved & Submitted v{res.RevisionNumber} ({res.DocumentMrid}) -> Status: {res.Status} [{res.EliaReasonCode}] {res.EliaReasonText}"
+                : $"Created new revision v{res.RevisionNumber} ({res.NominatedTotalMwh:F2} MWh).";
+
+            await ReloadScheduleAsync();
+        }
+        catch (Exception ex)
+        {
+            _bannerIsError = true;
+            _bannerText = ex.Message;
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private async Task ApproveAndSubmitCurrentAsync()
+    {
+        if (_schedule is null) return;
+        _isBusy = true;
+        try
+        {
+            using var scope = ScopeFactory.CreateScope();
+            var orchestrator = scope.ServiceProvider.GetRequiredService<INominationOrchestrator>();
+            var outcome = await orchestrator.ApproveAndOptionallySubmitAsync(_schedule.Id, "operator-ui", submitNow: true);
+            _bannerIsError = outcome is { IsAccepted: false };
+            _bannerText = outcome is null
+                ? "Approved."
+                : $"Elia B2B Response [{outcome.ReasonCode}]: {outcome.ReasonText} (HTTP {outcome.HttpStatusCode}, {outcome.DurationMs} ms)";
+            await ReloadScheduleAsync();
+        }
+        catch (Exception ex)
+        {
+            _bannerIsError = true;
+            _bannerText = ex.Message;
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private async Task SimulateEliaNackAsync()
+    {
+        if (_schedule is null) return;
+        _isBusy = true;
+        try
+        {
+            MockEliaProcessor.ForcedNackReasonCode = "A59";
+            MockEliaProcessor.ForcedNackReasonText = "Simulated Elia Gate/Capacity Constraint Rejection (Operator Test)";
+            using var scope = ScopeFactory.CreateScope();
+            var orchestrator = scope.ServiceProvider.GetRequiredService<INominationOrchestrator>();
+            var outcome = await orchestrator.SubmitCurrentRevisionAsync(_schedule.Id, "operator-nack-test");
+            _bannerIsError = true;
+            _bannerText = $"Simulated NACK Received [{outcome.ReasonCode}]: {outcome.ReasonText} — check the live SignalR alert strip above!";
+            await ReloadScheduleAsync();
+        }
+        finally
+        {
+            MockEliaProcessor.ForcedNackReasonCode = null;
+            MockEliaProcessor.ForcedNackReasonText = null;
+            _isBusy = false;
+        }
+    }
+
+    private async Task TogglePauseAutoSubmitAsync()
+    {
+        if (_schedule is null) return;
+        using var scope = ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+        var tracked = await db.OfftakeSchedules.FirstAsync(s => s.Id == _schedule.Id);
+        tracked.IsAutoSubmitPaused = !tracked.IsAutoSubmitPaused;
+        await db.SaveChangesAsync();
+        await ReloadScheduleAsync();
+    }
+
+    private static string GetBadgeClass(ScheduleStatus s) => s switch
+    {
+        ScheduleStatus.Confirmed or ScheduleStatus.Accepted => "badge-accepted",
+        ScheduleStatus.Approved => "badge-approved",
+        ScheduleStatus.RejectedNack or ScheduleStatus.TransmissionError => "badge-nack",
+        _ => "badge-validated"
+    };
+}

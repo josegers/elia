@@ -1,0 +1,211 @@
+@page "/import"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@inject IServiceScopeFactory ScopeFactory
+@inject IScheduleFileParser FileParser
+@inject NavigationManager Nav
+@inject TimeProvider TimeProvider
+
+<div class="page-header">
+    <div>
+        <h2>Import Electricity Purchase File (CSV / Excel / CIM XML)</h2>
+        <div style="font-size:13px; color:#64748b;">
+            Automatically normalizes PT60M or PT15M volumes (MWh, MW, kWh, kW) into Elia 0.1 MW quarter-hourly schedules.
+        </div>
+    </div>
+</div>
+
+@if (!string.IsNullOrWhiteSpace(_error))
+{
+    <div class="live-alert-banner critical" style="margin-bottom:16px;">
+        <span>@_error</span>
+    </div>
+}
+
+<div class="card" style="margin-bottom:18px;">
+    <div class="form-grid" style="margin-bottom:16px;">
+        <div class="form-group">
+            <label>Fallback / Target Delivery Date (CET)</label>
+            <input type="date" class="form-control"
+                   value="@_targetDate.ToString("yyyy-MM-dd")"
+                   @onchange="e => OnDateChanged(e.Value?.ToString())" />
+        </div>
+
+        <div class="form-group">
+            <label>Target Access Point (EAN-18)</label>
+            <select class="form-control" @bind="_selectedAccessPointEan">
+                @foreach (var ap in _accessPoints)
+                {
+                    <option value="@ap.Ean18Code">@ap.Name (@ap.Ean18Code)</option>
+                }
+            </select>
+        </div>
+
+        <div class="form-group">
+            <label>0.1 MW Rounding Strategy</label>
+            <select class="form-control" @bind="_roundingStrategy">
+                <option value="@RoundingStrategy.CumulativeEnergyPreserving">Cumulative Energy Preserving (Recommended)</option>
+                <option value="@RoundingStrategy.MidpointAwayFromZero">Standard Midpoint Rounding (Per Quarter)</option>
+            </select>
+        </div>
+    </div>
+
+    <div class="form-group">
+        <label>Select Schedule File (.csv, .xlsx, or .xml — up to 5 MB)</label>
+        <InputFile OnChange="HandleFileSelectedAsync" accept=".csv,.xlsx,.xml,.txt" class="form-control" />
+    </div>
+
+    <div style="margin-top:12px; font-size:12px; color:#64748b;">
+        <strong>Supported formats:</strong> Belgian semicolon CSV (<code>Hour;Purchase_MWh</code> with <code>,</code> or <code>.</code> decimals),
+        standard comma CSV, Excel workbooks (<code>.xlsx</code> with 24/23/25 hourly or 96/92/100 quarter-hourly rows),
+        or ENTSO-E / Elia CIM <code>Schedule_MarketDocument</code> XML.
+    </div>
+</div>
+
+@if (_preview is not null && _normalizedPreview is not null)
+{
+    <div class="card">
+        <h3 style="margin:0 0 10px 0; font-size:16px;">Parsed File Preview: @_uploadedFileName</h3>
+
+        <div class="kpi-grid">
+            <div class="card" style="background:#f8fafc;">
+                <div class="kpi-label">Detected Format</div>
+                <div class="kpi-value" style="font-size:16px;">@_preview.FormatSummary</div>
+                <div class="kpi-sub">Delivery Date: <strong>@_preview.DeliveryDate.ToString("yyyy-MM-dd")</strong></div>
+            </div>
+            <div class="card" style="background:#f8fafc;">
+                <div class="kpi-label">Raw Purchased Energy</div>
+                <div class="kpi-value">@_normalizedPreview.RawTotalMwh.ToString("F3") MWh</div>
+                <div class="kpi-sub">Before 0.1 MW rounding</div>
+            </div>
+            <div class="card" style="background:#f8fafc;">
+                <div class="kpi-label">Elia Nominated Energy</div>
+                <div class="kpi-value">@_normalizedPreview.NominatedTotalMwh.ToString("F3") MWh</div>
+                <div class="kpi-sub">Peak: @_normalizedPreview.PeakNominatedMw.ToString("F1") MW (@_normalizedPreview.Points.Count quarters)</div>
+            </div>
+        </div>
+
+        <div style="display:flex; gap:10px; margin-top:12px;">
+            <button class="btn btn-primary" disabled="@_isSubmitting" @onclick="() => CommitImportAsync(false)">
+                Save Schedule Revision
+            </button>
+            <button class="btn btn-success" disabled="@_isSubmitting" @onclick="() => CommitImportAsync(true)">
+                Save &amp; Submit to Elia B2B Immediately
+            </button>
+        </div>
+    </div>
+}
+
+@code {
+    private DateOnly _targetDate;
+    private string _selectedAccessPointEan = "";
+    private RoundingStrategy _roundingStrategy = RoundingStrategy.CumulativeEnergyPreserving;
+    private List<AccessPoint> _accessPoints = [];
+
+    private string? _uploadedFileName;
+    private ParsedScheduleFile? _preview;
+    private NormalizedCurveResult? _normalizedPreview;
+    private string? _error;
+    private bool _isSubmitting;
+
+    protected override async Task OnInitializedAsync()
+    {
+        _targetDate = DeliveryDayCalendar.GetBrusselsToday(TimeProvider.GetUtcNow()).AddDays(1);
+
+        using var scope = ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+        var settings = await db.BrpSettings.AsNoTracking().FirstAsync();
+        _roundingStrategy = settings.DefaultRoundingStrategy;
+
+        _accessPoints = await db.AccessPoints
+            .AsNoTracking()
+            .Where(a => a.IsActive)
+            .OrderByDescending(a => a.IsDefault)
+            .ToListAsync();
+
+        _selectedAccessPointEan = _accessPoints.FirstOrDefault()?.Ean18Code ?? "";
+    }
+
+    private void OnDateChanged(string? val)
+    {
+        if (DateOnly.TryParse(val, CultureInfo.InvariantCulture, DateTimeStyles.None, out var d))
+        {
+            _targetDate = d;
+        }
+    }
+
+    private async Task HandleFileSelectedAsync(InputFileChangeEventArgs e)
+    {
+        _error = null;
+        _preview = null;
+        _normalizedPreview = null;
+
+        try
+        {
+            var file = e.File;
+            _uploadedFileName = file.Name;
+
+            await using var stream = file.OpenReadStream(maxAllowedSize: 5 * 1024 * 1024);
+            using var ms = new MemoryStream();
+            await stream.CopyToAsync(ms);
+            ms.Position = 0;
+
+            _preview = FileParser.Parse(file.Name, ms, _targetDate);
+            if (!string.IsNullOrWhiteSpace(_preview.DetectedAccessPointEan) &&
+                _accessPoints.Any(a => a.Ean18Code == _preview.DetectedAccessPointEan))
+            {
+                _selectedAccessPointEan = _preview.DetectedAccessPointEan;
+            }
+
+            _normalizedPreview = PowerCurveNormalizer.Normalize(
+                _preview.DeliveryDate,
+                _preview.Values,
+                _preview.Unit,
+                _preview.Resolution,
+                _roundingStrategy);
+        }
+        catch (Exception ex)
+        {
+            _error = $"File parse error: {ex.Message}";
+        }
+    }
+
+    private async Task CommitImportAsync(bool submitImmediately)
+    {
+        if (_preview is null) return;
+        _isSubmitting = true;
+        _error = null;
+
+        try
+        {
+            using var scope = ScopeFactory.CreateScope();
+            var orchestrator = scope.ServiceProvider.GetRequiredService<INominationOrchestrator>();
+
+            var result = await orchestrator.IngestPurchaseAsync(new IngestPurchaseRequest(
+                DeliveryDate: _preview.DeliveryDate,
+                Values: _preview.Values,
+                Unit: _preview.Unit,
+                Resolution: _preview.Resolution,
+                AccessPointEan: _selectedAccessPointEan,
+                RoundingStrategy: _roundingStrategy,
+                Channel: $"FILE_UPLOAD ({_uploadedFileName})",
+                Actor: "operator-ui",
+                SubmitImmediatelyIfApproved: false));
+
+            if (submitImmediately)
+            {
+                await orchestrator.ApproveAndOptionallySubmitAsync(result.ScheduleId, "operator-ui", submitNow: true);
+            }
+
+            Nav.NavigateTo($"/schedules/{result.ScheduleId}");
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _isSubmitting = false;
+        }
+    }
+}

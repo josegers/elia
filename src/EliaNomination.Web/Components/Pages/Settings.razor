@@ -1,0 +1,313 @@
+@page "/settings"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@inject IServiceScopeFactory ScopeFactory
+@inject TimeProvider TimeProvider
+
+<div class="page-header">
+    <div>
+        <h2>BRP Configuration, Access Points &amp; Inbound API Keys</h2>
+        <div style="font-size:13px; color:#64748b;">
+            Manage your Belgian BRP EIC, Day-Ahead / Intraday gate-closure policies, EAN-18 Access Points, and REST API keys.
+        </div>
+    </div>
+</div>
+
+@if (!string.IsNullOrWhiteSpace(_statusMsg))
+{
+    <div class="live-alert-banner @(_isErr ? "critical" : "info")" style="margin-bottom:16px;">
+        <span>@_statusMsg</span>
+        <button class="btn btn-outline btn-sm" @onclick="() => _statusMsg = null">Close</button>
+    </div>
+}
+
+@if (_settings is not null)
+{
+    <div class="card" style="margin-bottom:20px;">
+        <h3 style="margin:0 0 14px 0; font-size:16px;">1. BRP Identity &amp; Automation Policy</h3>
+        <div class="form-grid">
+            <div class="form-group">
+                <label>BRP Organization Name</label>
+                <input class="form-control" @bind="_settings.BrpName" />
+            </div>
+            <div class="form-group">
+                <label>BRP EIC Code (16-char ENTSO-E Party EIC)</label>
+                <input class="form-control mono" maxlength="16" @bind="_settings.BrpEic" />
+            </div>
+            <div class="form-group">
+                <label>Submission Automation Mode</label>
+                <select class="form-control" @bind="_settings.SubmissionMode">
+                    <option value="@SubmissionMode.AutoSubmitWithSafetyChecks">Auto-Submit with Safety Checks (Recommended)</option>
+                    <option value="@SubmissionMode.ManualApprovalRequired">Manual Operator Approval Required</option>
+                    <option value="@SubmissionMode.ImmediateAutoSubmit">Immediate Auto-Submit on Ingestion</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Default 0.1 MW Rounding Strategy</label>
+                <select class="form-control" @bind="_settings.DefaultRoundingStrategy">
+                    <option value="@RoundingStrategy.CumulativeEnergyPreserving">Cumulative Energy Preserving</option>
+                    <option value="@RoundingStrategy.MidpointAwayFromZero">Midpoint Away From Zero</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Pre-Gate Auto-Submit Lead (mins before 14:30 CET)</label>
+                <input type="number" min="5" max="360" class="form-control" @bind="_settings.AutoSubmitMinutesBeforeGate" />
+            </div>
+            <div class="form-group">
+                <label>Intraday Quarter Freeze Lead (mins)</label>
+                <input type="number" min="5" max="180" class="form-control" @bind="_settings.IntradayFreezeLeadMinutes" />
+            </div>
+            <div class="form-group">
+                <label>Safety Max Delta Warning Threshold (%)</label>
+                <input type="number" step="1" min="1" max="500" class="form-control" @bind="_settings.MaxSafetyDeltaPercent" />
+            </div>
+        </div>
+        <div style="margin-top:14px;">
+            <button class="btn btn-primary" @onclick="SaveBrpSettingsAsync">Save BRP Policy</button>
+        </div>
+    </div>
+}
+
+<div class="card" style="margin-bottom:20px;">
+    <h3 style="margin:0 0 12px 0; font-size:16px;">2. Elia Offtake Access Points (EAN-18)</h3>
+    <table class="data-table" style="margin-bottom:16px;">
+        <thead>
+            <tr>
+                <th>EAN-18</th>
+                <th>Name</th>
+                <th>Grid Type</th>
+                <th>Plausible MW Bounds</th>
+                <th>Default</th>
+                <th>Status</th>
+            </tr>
+        </thead>
+        <tbody>
+            @foreach (var ap in _accessPoints)
+            {
+                <tr>
+                    <td class="mono"><strong>@ap.Ean18Code</strong></td>
+                    <td>@ap.Name</td>
+                    <td>@(ap.ConnectionType == GridConnectionType.DirectElia ? "Direct Elia HV" : $"DSO Global ({ap.DsoName})")</td>
+                    <td class="mono">@ap.MinExpectedMw.ToString("F1") – @ap.MaxExpectedMw.ToString("F1") MW</td>
+                    <td>@(ap.IsDefault ? "Yes" : "-")</td>
+                    <td><span class="badge @(ap.IsActive ? "badge-accepted" : "badge-missing")">@(ap.IsActive ? "Active" : "Disabled")</span></td>
+                </tr>
+            }
+        </tbody>
+    </table>
+
+    <div style="background:#f8fafc; padding:14px; border-radius:6px; border:1px solid #e2e8f0;">
+        <div style="font-weight:600; margin-bottom:10px;">Add New Access Point (GS1 Checksum Validated)</div>
+        <div class="form-grid">
+            <div class="form-group">
+                <label>18-Digit EAN (or 17-Digit Prefix to Auto-Compute Check Digit)</label>
+                <input class="form-control mono" maxlength="18" placeholder="e.g. 54144880003000003" @bind="_newEanInput" />
+            </div>
+            <div class="form-group">
+                <label>Access Point Name</label>
+                <input class="form-control" placeholder="e.g. ORES Wallonia Global Access Point" @bind="_newApName" />
+            </div>
+            <div class="form-group">
+                <label>Connection Type</label>
+                <select class="form-control" @bind="_newApType">
+                    <option value="@GridConnectionType.DirectElia">Direct Elia Grid Connection</option>
+                    <option value="@GridConnectionType.DsoGlobal">DSO Global Access Point</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Max Expected Offtake (MW)</label>
+                <input type="number" step="1" min="1" class="form-control" @bind="_newApMaxMw" />
+            </div>
+        </div>
+        <button class="btn btn-outline" style="margin-top:10px;" @onclick="AddAccessPointAsync">+ Add Access Point</button>
+    </div>
+</div>
+
+<div class="card">
+    <h3 style="margin:0 0 12px 0; font-size:16px;">3. Inbound REST API Keys (<code>X-Api-Key</code>)</h3>
+
+    @if (!string.IsNullOrWhiteSpace(_newlyGeneratedRawKey))
+    {
+        <div class="live-alert-banner warning" style="margin-bottom:14px;">
+            <div>
+                <strong>Copy your new API key now (shown once):</strong>
+                <div class="mono" style="font-size:14px; margin-top:4px; user-select:all;">@_newlyGeneratedRawKey</div>
+            </div>
+        </div>
+    }
+
+    <table class="data-table" style="margin-bottom:14px;">
+        <thead>
+            <tr>
+                <th>Key Name</th>
+                <th>Prefix</th>
+                <th>Status</th>
+                <th>Last Used (UTC)</th>
+                <th>Action</th>
+            </tr>
+        </thead>
+        <tbody>
+            @foreach (var k in _apiKeys)
+            {
+                <tr>
+                    <td>@k.Name</td>
+                    <td class="mono">@k.KeyPrefix********</td>
+                    <td><span class="badge @(k.IsActive ? "badge-accepted" : "badge-nack")">@(k.IsActive ? "Active" : "Revoked")</span></td>
+                    <td class="mono">@(k.LastUsedAtUtc?.ToString("yyyy-MM-dd HH:mm:ss") ?? "Never")</td>
+                    <td>
+                        @if (k.IsActive)
+                        {
+                            <button class="btn btn-outline btn-sm" @onclick="() => RevokeKeyAsync(k.Id)">Revoke</button>
+                        }
+                    </td>
+                </tr>
+            }
+        </tbody>
+    </table>
+
+    <div style="display:flex; gap:10px; align-items:center; margin-bottom:14px;">
+        <input class="form-control" style="max-width:280px;" placeholder="New API Client Name (e.g. ETRM System)" @bind="_newKeyName" />
+        <button class="btn btn-outline" @onclick="GenerateApiKeyAsync">+ Generate API Key</button>
+    </div>
+
+    <div style="font-size:12px; color:#475569;">
+        <strong>Sample REST API Ingestion Request (24 Hourly MWh Purchase Volumes):</strong>
+        <div class="xml-box" style="margin-top:6px; max-height:170px;">curl -X POST http://localhost:5095/api/v1/purchases \
+  -H "Content-Type: application/json" \
+  -H "X-Api-Key: elia-dev-api-key-2026" \
+  -H "Idempotency-Key: trade-batch-20261208-01" \
+  -d '{"deliveryDate":"2026-12-08","unit":"MWh","resolution":"PT60M","submitImmediatelyIfApproved":true,"values":[22.4,21.8,21.5,21.5,22.0,24.5,30.2,35.6,38.4,39.1,39.5,38.8,37.2,38.0,38.9,39.2,38.5,36.4,33.1,29.8,27.4,25.1,23.6,22.9]}'</div>
+    </div>
+</div>
+
+@code {
+    private BrpSettings? _settings;
+    private List<AccessPoint> _accessPoints = [];
+    private List<ApiKeyCredential> _apiKeys = [];
+
+    private string _newEanInput = "";
+    private string _newApName = "";
+    private GridConnectionType _newApType = GridConnectionType.DirectElia;
+    private decimal _newApMaxMw = 100m;
+
+    private string _newKeyName = "";
+    private string? _newlyGeneratedRawKey;
+    private string? _statusMsg;
+    private bool _isErr;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await ReloadAllAsync();
+    }
+
+    private async Task ReloadAllAsync()
+    {
+        using var scope = ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+        _settings = await db.BrpSettings.FirstAsync();
+        _accessPoints = await db.AccessPoints.OrderByDescending(a => a.IsDefault).ThenBy(a => a.Name).ToListAsync();
+        _apiKeys = await db.ApiKeyCredentials.OrderByDescending(k => k.CreatedAtUtc).ToListAsync();
+    }
+
+    private async Task SaveBrpSettingsAsync()
+    {
+        if (_settings is null) return;
+        if (!EicCode.TryParse(_settings.BrpEic, out var validEic, out var err))
+        {
+            _isErr = true;
+            _statusMsg = $"Invalid BRP EIC: {err}";
+            return;
+        }
+
+        using var scope = ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+        var tracked = await db.BrpSettings.FirstAsync();
+        tracked.BrpName = _settings.BrpName;
+        tracked.BrpEic = validEic!.Value;
+        tracked.SubmissionMode = _settings.SubmissionMode;
+        tracked.DefaultRoundingStrategy = _settings.DefaultRoundingStrategy;
+        tracked.AutoSubmitMinutesBeforeGate = _settings.AutoSubmitMinutesBeforeGate;
+        tracked.IntradayFreezeLeadMinutes = _settings.IntradayFreezeLeadMinutes;
+        tracked.MaxSafetyDeltaPercent = _settings.MaxSafetyDeltaPercent;
+        tracked.UpdatedAtUtc = TimeProvider.GetUtcNow();
+        await db.SaveChangesAsync();
+
+        _isErr = false;
+        _statusMsg = "BRP identity & automation policy saved.";
+        await ReloadAllAsync();
+    }
+
+    private async Task AddAccessPointAsync()
+    {
+        try
+        {
+            string clean = _newEanInput.Trim();
+            Ean18 ean = clean.Length == 17
+                ? Ean18.CreateFromPrefix17(clean)
+                : Ean18.Parse(clean);
+
+            if (string.IsNullOrWhiteSpace(_newApName))
+            {
+                throw new ArgumentException("Access Point name is required.");
+            }
+
+            using var scope = ScopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+            db.AccessPoints.Add(new AccessPoint
+            {
+                Ean18Code = ean.Value,
+                Name = _newApName.Trim(),
+                ConnectionType = _newApType,
+                MaxExpectedMw = _newApMaxMw,
+                CreatedAtUtc = TimeProvider.GetUtcNow()
+            });
+            await db.SaveChangesAsync();
+
+            _newEanInput = "";
+            _newApName = "";
+            _isErr = false;
+            _statusMsg = $"Added Access Point {ean.Value}.";
+            await ReloadAllAsync();
+        }
+        catch (Exception ex)
+        {
+            _isErr = true;
+            _statusMsg = ex.Message;
+        }
+    }
+
+    private async Task GenerateApiKeyAsync()
+    {
+        string label = string.IsNullOrWhiteSpace(_newKeyName) ? "API Integration Key" : _newKeyName.Trim();
+        string rawKey = $"elia-key-{Guid.NewGuid():N}";
+
+        using var scope = ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+        db.ApiKeyCredentials.Add(new ApiKeyCredential
+        {
+            Name = label,
+            KeyPrefix = rawKey[..12],
+            KeySha256Hash = DatabaseInitializer.ComputeSha256Hex(rawKey),
+            IsActive = true,
+            CreatedAtUtc = TimeProvider.GetUtcNow()
+        });
+        await db.SaveChangesAsync();
+
+        _newlyGeneratedRawKey = rawKey;
+        _newKeyName = "";
+        await ReloadAllAsync();
+    }
+
+    private async Task RevokeKeyAsync(Guid id)
+    {
+        using var scope = ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+        var k = await db.ApiKeyCredentials.FirstOrDefaultAsync(x => x.Id == id);
+        if (k is not null)
+        {
+            k.IsActive = false;
+            await db.SaveChangesAsync();
+        }
+        await ReloadAllAsync();
+    }
+}

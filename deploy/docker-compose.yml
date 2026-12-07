@@ -1,0 +1,47 @@
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    container_name: elia-mssql
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "Elia_Strong_Sql2026!"
+      MSSQL_PID: "Developer"
+    ports:
+      - "1433:1433"
+    volumes:
+      - elia_mssql_data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'Elia_Strong_Sql2026!' -C -Q 'SELECT 1' || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P 'Elia_Strong_Sql2026!' -Q 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mock-elia:
+    build:
+      context: ..
+      dockerfile: Dockerfile.mock-elia
+    container_name: elia-mock-b2b
+    ports:
+      - "5185:5185"
+
+  elia-nomination-web:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: elia-nomination-web
+    depends_on:
+      mssql:
+        condition: service_healthy
+      mock-elia:
+        condition: service_started
+    environment:
+      ASPNETCORE_ENVIRONMENT: "Production"
+      Database__Provider: "SqlServer"
+      ConnectionStrings__DefaultConnection: "Server=mssql,1433;Database=EliaNomination;User Id=sa;Password=Elia_Strong_Sql2026!;TrustServerCertificate=True;"
+      EliaB2B__Environment: "Mock"
+      EliaB2B__EndpointUrl: "http://mock-elia:5185/b2b/v1/schedules"
+    ports:
+      - "8080:8080"
+
+volumes:
+  elia_mssql_data:

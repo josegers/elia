@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+           xmlns:tns="urn:iec62325.351:tc57wg16:451-1:acknowledgementdocument:7:0"
+           targetNamespace="urn:iec62325.351:tc57wg16:451-1:acknowledgementdocument:7:0"
+           elementFormDefault="qualified">
+
+  <xs:complexType name="PartyID_String">
+    <xs:simpleContent>
+      <xs:extension base="xs:string">
+        <xs:attribute name="codingScheme" type="xs:string" use="required" />
+      </xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+
+  <xs:complexType name="Reason">
+    <xs:sequence>
+      <xs:element name="code" type="xs:string" />
+      <xs:element name="text" type="xs:string" minOccurs="0" />
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:complexType name="Acknowledgement_MarketDocument">
+    <xs:sequence>
+      <xs:element name="mRID" type="xs:string" />
+      <xs:element name="createdDateTime" type="xs:dateTime" />
+      <xs:element name="sender_MarketParticipant.mRID" type="tns:PartyID_String" />
+      <xs:element name="sender_MarketParticipant.marketRole.type" type="xs:string" />
+      <xs:element name="receiver_MarketParticipant.mRID" type="tns:PartyID_String" />
+      <xs:element name="receiver_MarketParticipant.marketRole.type" type="xs:string" />
+      <xs:element name="received_MarketDocument.mRID" type="xs:string" />
+      <xs:element name="received_MarketDocument.revisionNumber" type="xs:positiveInteger" />
+      <xs:element name="received_MarketDocument.type" type="xs:string" />
+      <xs:element name="Reason" type="tns:Reason" minOccurs="1" maxOccurs="unbounded" />
+    </xs:sequence>
+  </xs:complexType>
+
+  <xs:element name="Acknowledgement_MarketDocument" type="tns:Acknowledgement_MarketDocument" />
+</xs:schema>

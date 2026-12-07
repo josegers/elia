@@ -1,0 +1,26 @@
+# NGINX Ingress configured with sticky sessions & WebSocket upgrades required for Blazor Interactive Server & SignalR
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: elia-nomination-ingress
+  namespace: elia-nomination
+  annotations:
+    nginx.ingress.kubernetes.io/affinity: "cookie"
+    nginx.ingress.kubernetes.io/session-cookie-name: "ELIA_BLAZOR_AFFINITY"
+    nginx.ingress.kubernetes.io/session-cookie-max-age: "14400"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: elia-nominations.internal.company.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: elia-nomination-svc
+                port:
+                  number: 80

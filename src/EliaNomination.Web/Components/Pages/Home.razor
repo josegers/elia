@@ -1,0 +1,325 @@
+@page "/"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@implements IDisposable
+@inject IServiceScopeFactory ScopeFactory
+@inject RealtimeAlertBroadcaster AlertBroadcaster
+@inject NavigationManager Nav
+@inject TimeProvider TimeProvider
+
+<div class="page-header">
+    <div>
+        <h2>Offtake Nomination Portfolio &amp; 14-Day Matrix</h2>
+        <div style="color:#64748b; font-size:13px;">
+            Belgian Physical Consumption Schedules (PT15M &bull; 0.1 MW Precision &bull; 14:30 CET Day-Ahead Gate)
+        </div>
+    </div>
+    <div style="display:flex; gap:10px;">
+        <a href="/import" class="btn btn-outline">Import CSV / Excel / XML</a>
+        @if (_tomorrowPrimaryScheduleId.HasValue)
+        {
+            <a href="/schedules/@_tomorrowPrimaryScheduleId.Value" class="btn btn-primary">
+                Open Tomorrow (@_tomorrow.ToString("yyyy-MM-dd")) Workbench
+            </a>
+        }
+    </div>
+</div>
+
+@if (!string.IsNullOrWhiteSpace(_feedbackMessage))
+{
+    <div class="live-alert-banner info" style="margin-bottom:16px;">
+        <span>@_feedbackMessage</span>
+        <button class="btn btn-outline btn-sm" @onclick="() => _feedbackMessage = null">Close</button>
+    </div>
+}
+
+<div class="kpi-grid">
+    <div class="card">
+        <div class="kpi-label">Tomorrow (@_tomorrow.ToString("MM-dd")) Readiness</div>
+        <div class="kpi-value">@_tomorrowAcceptedCount / @_accessPoints.Count Accepted</div>
+        <div class="kpi-sub">Total D+1 Scheduled: <strong>@_tomorrowTotalMwh.ToString("F2") MWh</strong></div>
+    </div>
+
+    <div class="card">
+        <div class="kpi-label">Today (@_today.ToString("MM-dd")) Intraday</div>
+        <div class="kpi-value">@_todayTotalMwh.ToString("F2") MWh</div>
+        <div class="kpi-sub">Active physical delivery in Belgium</div>
+    </div>
+
+    <div class="card">
+        <div class="kpi-label">Submission Policy</div>
+        <div class="kpi-value" style="font-size:18px;">@FormatMode(_submissionMode)</div>
+        <div class="kpi-sub">Pre-gate auto-submit: T-@(_autoSubmitLeadMin)m before 14:30 CET</div>
+    </div>
+
+    <div class="card">
+        <div class="kpi-label">Active Access Points</div>
+        <div class="kpi-value">@_accessPoints.Count EANs</div>
+        <div class="kpi-sub">Direct Elia HV &amp; DSO Global perimeters</div>
+    </div>
+</div>
+
+@foreach (var ap in _accessPoints)
+{
+    <div class="card" style="margin-bottom:20px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <div>
+                <h3 style="margin:0; font-size:16px;">@ap.Name</h3>
+                <div style="font-size:12px; color:#64748b;">
+                    EAN-18: <strong class="mono">@ap.Ean18Code</strong>
+                    &bull; Type: @(ap.ConnectionType == GridConnectionType.DirectElia ? "Direct Elia Grid" : $"DSO Global ({ap.DsoName ?? "DGO"})")
+                    &bull; Plausible Bounds: @ap.MinExpectedMw.ToString("F1")–@ap.MaxExpectedMw.ToString("F1") MW
+                </div>
+            </div>
+        </div>
+
+        <div style="overflow-x:auto;">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th>Delivery Date (CET)</th>
+                        <th>DST Quarters</th>
+                        <th>Timeframe</th>
+                        <th>Status</th>
+                        <th>Rev</th>
+                        <th>Nominated Energy</th>
+                        <th>Peak Power</th>
+                        <th>Elia B2B Feedback</th>
+                        <th style="text-align:right;">Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var date in _matrixDates)
+                    {
+                        var window = DeliveryDayCalendar.GetDeliveryWindow(date);
+                        _scheduleLookup.TryGetValue((date, ap.Id), out var sched);
+                        var rev = sched?.GetCurrentRevision();
+                        bool isDaOpen = DeliveryDayCalendar.IsDayAheadOpen(date, TimeProvider.GetUtcNow());
+
+                        <tr style="@(date == _tomorrow ? "background:#f0f9ff;" : "")">
+                            <td>
+                                <strong class="mono">@date.ToString("yyyy-MM-dd")</strong>
+                                <span style="font-size:11.5px; color:#64748b; margin-left:6px;">
+                                    @GetDayTag(date)
+                                </span>
+                            </td>
+                            <td class="mono">
+                                @window.QuarterCount Q
+                                @if (window.QuarterCount != 96)
+                                {
+                                    <span class="badge badge-validated" style="margin-left:4px;">DST</span>
+                                }
+                            </td>
+                            <td>@(rev?.Timeframe.ToString() ?? (isDaOpen ? "DayAhead" : "Intraday"))</td>
+                            <td>
+                                @if (sched is null)
+                                {
+                                    <span class="badge badge-missing">Missing</span>
+                                }
+                                else
+                                {
+                                    <span class="badge @GetBadgeClass(sched.Status)">@sched.Status</span>
+                                }
+                            </td>
+                            <td class="mono">@(sched is null ? "-" : $"v{sched.CurrentRevisionNumber}")</td>
+                            <td class="mono">@(rev is null ? "-" : $"{rev.NominatedTotalMwh:F2} MWh")</td>
+                            <td class="mono">@(rev is null ? "-" : $"{rev.PeakMw:F1} MW")</td>
+                            <td style="font-size:12px; color:#475569; max-width:260px;">
+                                @if (!string.IsNullOrWhiteSpace(rev?.ValidationWarnings))
+                                {
+                                    <div style="color:#b45309; font-weight:600;">Warning: @rev.ValidationWarnings</div>
+                                }
+                                @if (!string.IsNullOrWhiteSpace(rev?.EliaReasonCode))
+                                {
+                                    <span>[@rev.EliaReasonCode] @Truncate(rev.EliaReasonText, 70)</span>
+                                }
+                                else
+                                {
+                                    <span>-</span>
+                                }
+                            </td>
+                            <td style="text-align:right; white-space:nowrap;">
+                                @if (sched is not null)
+                                {
+                                    <a class="btn btn-outline btn-sm" href="/schedules/@sched.Id">Workbench</a>
+                                    @if (sched.Status is ScheduleStatus.Approved or ScheduleStatus.Validated or ScheduleStatus.RejectedNack or ScheduleStatus.TransmissionError)
+                                    {
+                                        <button class="btn btn-success btn-sm" style="margin-left:4px;"
+                                                disabled="@_isBusy"
+                                                @onclick="() => QuickSubmitAsync(sched.Id)">
+                                            Submit B2B
+                                        </button>
+                                    }
+                                }
+                                else
+                                {
+                                    <button class="btn btn-outline btn-sm"
+                                            disabled="@_isBusy"
+                                            @onclick="() => InitializeScheduleForDateAsync(date, ap)">
+                                        + Create Schedule
+                                    </button>
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    </div>
+}
+
+@code {
+    private DateOnly _today;
+    private DateOnly _tomorrow;
+    private List<DateOnly> _matrixDates = [];
+    private List<AccessPoint> _accessPoints = [];
+    private Dictionary<(DateOnly, Guid), OfftakeSchedule> _scheduleLookup = new();
+
+    private Guid? _tomorrowPrimaryScheduleId;
+    private int _tomorrowAcceptedCount;
+    private decimal _tomorrowTotalMwh;
+    private decimal _todayTotalMwh;
+    private SubmissionMode _submissionMode;
+    private int _autoSubmitLeadMin;
+    private bool _isBusy;
+    private string? _feedbackMessage;
+
+    protected override async Task OnInitializedAsync()
+    {
+        AlertBroadcaster.OnScheduleChanged += HandleScheduleChanged;
+        await LoadPortfolioAsync();
+    }
+
+    private async Task LoadPortfolioAsync()
+    {
+        var nowUtc = TimeProvider.GetUtcNow();
+        _today = DeliveryDayCalendar.GetBrusselsToday(nowUtc);
+        _tomorrow = _today.AddDays(1);
+        _matrixDates = Enumerable.Range(-1, 10).Select(offset => _today.AddDays(offset)).ToList();
+
+        var minDate = _matrixDates.First();
+        var maxDate = _matrixDates.Last();
+
+        using var scope = ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+
+        var settings = await db.BrpSettings.AsNoTracking().FirstAsync();
+        _submissionMode = settings.SubmissionMode;
+        _autoSubmitLeadMin = settings.AutoSubmitMinutesBeforeGate;
+
+        _accessPoints = await db.AccessPoints
+            .AsNoTracking()
+            .Where(a => a.IsActive)
+            .OrderByDescending(a => a.IsDefault)
+            .ThenBy(a => a.Name)
+            .ToListAsync();
+
+        var schedules = await db.OfftakeSchedules
+            .AsNoTracking()
+            .Include(s => s.Revisions)
+            .Where(s => s.DeliveryDate >= minDate && s.DeliveryDate <= maxDate)
+            .ToListAsync();
+
+        _scheduleLookup = schedules.ToDictionary(s => (s.DeliveryDate, s.AccessPointId));
+
+        var tomorrowScheds = schedules.Where(s => s.DeliveryDate == _tomorrow).ToList();
+        _tomorrowAcceptedCount = tomorrowScheds.Count(s => s.Status is ScheduleStatus.Accepted or ScheduleStatus.Confirmed);
+        _tomorrowTotalMwh = tomorrowScheds.Sum(s => s.GetCurrentRevision()?.NominatedTotalMwh ?? 0m);
+        _todayTotalMwh = schedules.Where(s => s.DeliveryDate == _today).Sum(s => s.GetCurrentRevision()?.NominatedTotalMwh ?? 0m);
+
+        var defaultAp = _accessPoints.FirstOrDefault();
+        if (defaultAp is not null && _scheduleLookup.TryGetValue((_tomorrow, defaultAp.Id), out var tomPrimary))
+        {
+            _tomorrowPrimaryScheduleId = tomPrimary.Id;
+        }
+    }
+
+    private async Task QuickSubmitAsync(Guid scheduleId)
+    {
+        _isBusy = true;
+        try
+        {
+            using var scope = ScopeFactory.CreateScope();
+            var orchestrator = scope.ServiceProvider.GetRequiredService<INominationOrchestrator>();
+            var outcome = await orchestrator.SubmitCurrentRevisionAsync(scheduleId, "operator-ui");
+            _feedbackMessage = outcome.IsAccepted
+                ? $"Elia ACK [{outcome.ReasonCode}]: {outcome.ReasonText} ({outcome.DurationMs} ms)"
+                : $"Elia Rejection [{outcome.ReasonCode}]: {outcome.ReasonText}";
+            await LoadPortfolioAsync();
+        }
+        catch (Exception ex)
+        {
+            _feedbackMessage = $"Submission error: {ex.Message}";
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private async Task InitializeScheduleForDateAsync(DateOnly date, AccessPoint ap)
+    {
+        _isBusy = true;
+        try
+        {
+            var window = DeliveryDayCalendar.GetDeliveryWindow(date);
+            decimal seedMw = Math.Max(ap.MinExpectedMw, 10.0m);
+            var flatValues = Enumerable.Repeat(seedMw, window.QuarterCount).ToList();
+
+            using var scope = ScopeFactory.CreateScope();
+            var orchestrator = scope.ServiceProvider.GetRequiredService<INominationOrchestrator>();
+            var result = await orchestrator.IngestPurchaseAsync(new IngestPurchaseRequest(
+                DeliveryDate: date,
+                Values: flatValues,
+                Unit: PowerUnit.MW,
+                Resolution: CurveResolution.PT15M,
+                AccessPointEan: ap.Ean18Code,
+                Channel: "MANUAL_INIT",
+                Actor: "operator-ui"));
+
+            Nav.NavigateTo($"/schedules/{result.ScheduleId}");
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private void HandleScheduleChanged(Guid id, DateOnly date)
+    {
+        _ = InvokeAsync(async () =>
+        {
+            await LoadPortfolioAsync();
+            StateHasChanged();
+        });
+    }
+
+    private string GetDayTag(DateOnly d) =>
+        d == _today ? "(Today - Intraday)" :
+        d == _tomorrow ? "(Tomorrow - D+1)" :
+        d.DayOfWeek.ToString()[..3];
+
+    private static string GetBadgeClass(ScheduleStatus s) => s switch
+    {
+        ScheduleStatus.Confirmed or ScheduleStatus.Accepted => "badge-accepted",
+        ScheduleStatus.Approved => "badge-approved",
+        ScheduleStatus.RejectedNack or ScheduleStatus.TransmissionError => "badge-nack",
+        _ => "badge-validated"
+    };
+
+    private static string FormatMode(SubmissionMode m) => m switch
+    {
+        SubmissionMode.AutoSubmitWithSafetyChecks => "Auto + Safety Checks",
+        SubmissionMode.ManualApprovalRequired => "Manual Approval",
+        SubmissionMode.ImmediateAutoSubmit => "Immediate Auto",
+        _ => m.ToString()
+    };
+
+    private static string Truncate(string? s, int max) =>
+        string.IsNullOrEmpty(s) ? "" : (s.Length <= max ? s : s[..max] + "...");
+
+    public void Dispose()
+    {
+        AlertBroadcaster.OnScheduleChanged -= HandleScheduleChanged;
+    }
+}

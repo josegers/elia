@@ -1,0 +1,184 @@
+@implements IDisposable
+@inject IServiceScopeFactory ScopeFactory
+@inject RealtimeAlertBroadcaster AlertBroadcaster
+@inject IEliaB2BClient B2BClient
+@inject Microsoft.Extensions.Options.IOptions<EliaB2BOptions> B2BOptions
+@inject TimeProvider TimeProvider
+
+<header class="top-command-bar">
+    <div class="command-metrics">
+        <span class="metric-chip mono" title="Belgian Electricity Market Local Time (Europe/Brussels)">
+            Brussels: @_brusselsNowText
+        </span>
+
+        <span class="metric-chip @_gateChipClass mono" title="Countdown to 14:30 CET Day-Ahead Offtake Nomination Gate Closure">
+            DA Gate (@_nextDaDeliveryText): @_gateCountdownText
+        </span>
+
+        <span class="metric-chip @(_b2bEnv == B2BEnvironment.Production ? "ok" : "warn")">
+            B2B Target: @_b2bEnv
+        </span>
+
+        <span class="metric-chip @(_certHealth.Severity == AlertSeverity.Critical ? "urgent" : _certHealth.Severity == AlertSeverity.Warning ? "warn" : "ok")"
+              title="@_certHealth.StatusText">
+            mTLS: @(_certHealth.IsConfigured ? $"{_certHealth.DaysRemaining}d valid" : (_b2bEnv == B2BEnvironment.Mock ? "Mock Mode" : "Missing PFX!"))
+        </span>
+    </div>
+
+    <div style="font-size:12px; color:#64748b;">
+        Control Area: <strong class="mono">10YBE----------2</strong> &bull; BRP: <strong class="mono">@_brpEic</strong>
+    </div>
+</header>
+
+@if (_activeAlerts.Count > 0)
+{
+    <div class="alert-strip-container">
+        @foreach (var alert in _activeAlerts.Take(4))
+        {
+            string sevClass = alert.Severity switch
+            {
+                AlertSeverity.Critical => "critical",
+                AlertSeverity.Warning => "warning",
+                _ => "info"
+            };
+            <div class="live-alert-banner @sevClass">
+                <div>
+                    <strong>[@alert.Category] @alert.Title</strong>
+                    <div style="font-size:12px; margin-top:2px;">@alert.Message</div>
+                </div>
+                <div style="display:flex; gap:8px; flex-shrink:0;">
+                    @if (alert.RelatedScheduleId.HasValue)
+                    {
+                        <a class="btn btn-outline btn-sm" href="/schedules/@alert.RelatedScheduleId.Value">Open Schedule</a>
+                    }
+                    <button class="btn btn-outline btn-sm" @onclick="() => AcknowledgeAlertAsync(alert.Id)">Dismiss</button>
+                </div>
+            </div>
+        }
+    </div>
+}
+
+@code {
+    private PeriodicTimer? _clockTimer;
+    private CancellationTokenSource? _cts;
+
+    private string _brusselsNowText = "";
+    private string _nextDaDeliveryText = "";
+    private string _gateCountdownText = "";
+    private string _gateChipClass = "ok";
+    private string _brpEic = "";
+    private TimeOnly _gateTimeLocal = new(14, 30);
+    private B2BEnvironment _b2bEnv;
+    private CertificateHealthStatus _certHealth = new(false, null, null, null, null, AlertSeverity.Info, "");
+    private List<SystemAlert> _activeAlerts = [];
+
+    protected override async Task OnInitializedAsync()
+    {
+        _b2bEnv = B2BOptions.Value.Environment;
+        _certHealth = B2BClient.GetClientCertificateHealth();
+
+        AlertBroadcaster.OnAlertPublished += HandleLiveAlert;
+        await ReloadAlertsAndSettingsAsync();
+        UpdateClockMetrics();
+
+        _cts = new CancellationTokenSource();
+        _clockTimer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        _ = RunClockLoopAsync(_cts.Token);
+    }
+
+    private async Task RunClockLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (_clockTimer is not null && await _clockTimer.WaitForNextTickAsync(ct))
+            {
+                UpdateClockMetrics();
+                await InvokeAsync(StateHasChanged);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private void UpdateClockMetrics()
+    {
+        var nowUtc = TimeProvider.GetUtcNow();
+        var brusselsLocal = DeliveryDayCalendar.ToBrusselsLocal(nowUtc);
+        string tzAbbr = brusselsLocal.Offset.Hours == 2 ? "CEST" : "CET";
+        _brusselsNowText = $"{brusselsLocal:yyyy-MM-dd HH:mm:ss} {tzAbbr}";
+
+        var today = DateOnly.FromDateTime(brusselsLocal.DateTime);
+        var tomorrow = today.AddDays(1);
+        var tomorrowGate = DeliveryDayCalendar.GetDayAheadGateClosureUtc(tomorrow, _gateTimeLocal);
+
+        DateOnly targetDay = tomorrow;
+        DateTimeOffset targetGate = tomorrowGate;
+        if (nowUtc >= tomorrowGate)
+        {
+            targetDay = tomorrow.AddDays(1);
+            targetGate = DeliveryDayCalendar.GetDayAheadGateClosureUtc(targetDay, _gateTimeLocal);
+        }
+
+        _nextDaDeliveryText = targetDay.ToString("MM-dd");
+        var remaining = targetGate - nowUtc;
+        _gateCountdownText = $"{(int)remaining.TotalHours:D2}h {remaining.Minutes:D2}m {remaining.Seconds:D2}s";
+
+        _gateChipClass = remaining.TotalMinutes switch
+        {
+            <= 15 => "urgent",
+            <= 60 => "warn",
+            _ => "ok"
+        };
+    }
+
+    private async Task ReloadAlertsAndSettingsAsync()
+    {
+        using var scope = ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+
+        var settings = await db.BrpSettings.AsNoTracking().FirstOrDefaultAsync();
+        if (settings is not null)
+        {
+            _brpEic = settings.BrpEic;
+            _gateTimeLocal = settings.DayAheadGateTimeLocal;
+        }
+
+        _activeAlerts = await db.SystemAlerts
+            .AsNoTracking()
+            .Where(a => !a.IsAcknowledged)
+            .OrderByDescending(a => a.CreatedAtUtc)
+            .Take(6)
+            .ToListAsync();
+    }
+
+    private void HandleLiveAlert(LiveAlertNotification notification)
+    {
+        _ = InvokeAsync(async () =>
+        {
+            await ReloadAlertsAndSettingsAsync();
+            StateHasChanged();
+        });
+    }
+
+    private async Task AcknowledgeAlertAsync(Guid alertId)
+    {
+        using var scope = ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+        var alert = await db.SystemAlerts.FirstOrDefaultAsync(a => a.Id == alertId);
+        if (alert is not null)
+        {
+            alert.IsAcknowledged = true;
+            alert.AcknowledgedAtUtc = TimeProvider.GetUtcNow();
+            alert.AcknowledgedBy = "operator";
+            await db.SaveChangesAsync();
+        }
+        await ReloadAlertsAndSettingsAsync();
+    }
+
+    public void Dispose()
+    {
+        AlertBroadcaster.OnAlertPublished -= HandleLiveAlert;
+        _cts?.Cancel();
+        _clockTimer?.Dispose();
+        _cts?.Dispose();
+    }
+}

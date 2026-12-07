@@ -1,0 +1,26 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+
+COPY Directory.Build.props ./
+COPY src/EliaNomination.Domain/EliaNomination.Domain.csproj src/EliaNomination.Domain/
+COPY src/EliaNomination.Application/EliaNomination.Application.csproj src/EliaNomination.Application/
+COPY src/EliaNomination.Infrastructure/EliaNomination.Infrastructure.csproj src/EliaNomination.Infrastructure/
+COPY src/EliaNomination.MockEliaServer/EliaNomination.MockEliaServer.csproj src/EliaNomination.MockEliaServer/
+
+RUN dotnet restore src/EliaNomination.MockEliaServer/EliaNomination.MockEliaServer.csproj
+
+COPY schemas/ schemas/
+COPY src/ src/
+
+RUN dotnet publish src/EliaNomination.MockEliaServer/EliaNomination.MockEliaServer.csproj -c Release -o /app/publish /p:UseAppHost=false
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS final
+WORKDIR /app
+
+ENV ASPNETCORE_URLS=http://+:5185 \
+    TZ=Europe/Brussels
+
+EXPOSE 5185
+COPY --from=build /app/publish .
+USER $APP_UID
+ENTRYPOINT ["dotnet", "EliaNomination.MockEliaServer.dll"]

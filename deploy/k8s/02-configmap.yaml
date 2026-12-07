@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: elia-nomination-config
+  namespace: elia-nomination
+data:
+  ASPNETCORE_ENVIRONMENT: "Production"
+  TZ: "Europe/Brussels"
+  Database__Provider: "SqlServer"
+  Database__SeedDemoSchedules: "false"
+  EliaB2B__Environment: "Production"
+  # Replace with official Elia B2B endpoint URL from Elia B2B E-Nomination Implementation Guide
+  EliaB2B__EndpointUrl: "https://nominations-b2b.elia.be/B2B/ScheduleService"
+  EliaB2B__ClientCertificatePfxPath: "/mnt/secrets-store/elia-b2b-client.pfx"
+  EliaB2B__AllowUntrustedServerCertificateInDev: "false"
+  EliaB2B__CertExpiryWarningDays: "30"
+  Workers__EnableWatchdog: "true"

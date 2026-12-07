@@ -1,0 +1,111 @@
+@page "/audit"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@inject IServiceScopeFactory ScopeFactory
+
+<div class="page-header">
+    <div>
+        <h2>Elia B2B XML Transmission &amp; Acknowledgement Audit Trail</h2>
+        <div style="font-size:13px; color:#64748b;">
+            Immutable regulatory log of every outbound CIM <code>Schedule_MarketDocument</code> and inbound Elia <code>Acknowledgement_MarketDocument</code>.
+        </div>
+    </div>
+    <button class="btn btn-outline" @onclick="LoadAuditsAsync">Refresh Log</button>
+</div>
+
+<div class="card" style="margin-bottom:18px;">
+    @if (_audits.Count == 0)
+    {
+        <div style="color:#64748b; padding:12px 0;">
+            No B2B XML transmissions recorded yet. Submit a schedule from the Portfolio or Schedule Workbench to inspect live CIM XML traffic.
+        </div>
+    }
+    else
+    {
+        <table class="data-table">
+            <thead>
+                <tr>
+                    <th>Sent (UTC)</th>
+                    <th>Document mRID</th>
+                    <th>Rev</th>
+                    <th>Result</th>
+                    <th>HTTP</th>
+                    <th>Reason</th>
+                    <th>Latency</th>
+                    <th>SHA-256</th>
+                    <th>XML</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (var a in _audits)
+                {
+                    <tr style="@(_selectedAudit?.Id == a.Id ? "background:#f0f9ff;" : "")">
+                        <td class="mono">@a.SentAtUtc.ToString("yyyy-MM-dd HH:mm:ss")</td>
+                        <td class="mono"><strong>@a.DocumentMrid</strong></td>
+                        <td class="mono">v@(a.RevisionNumber)</td>
+                        <td>
+                            <span class="badge @(a.IsAccepted ? "badge-accepted" : "badge-nack")">
+                                @(a.IsAccepted ? "ACK" : "NACK / ERR")
+                            </span>
+                        </td>
+                        <td class="mono">@(a.HttpStatusCode?.ToString() ?? "-")</td>
+                        <td style="font-size:12px;">[@a.ReasonCode] @a.ReasonText</td>
+                        <td class="mono">@a.DurationMs ms</td>
+                        <td class="mono" style="font-size:11px;" title="@a.OutboundSha256">@a.OutboundSha256[..12]...</td>
+                        <td>
+                            <button class="btn btn-outline btn-sm" @onclick="() => _selectedAudit = a">Inspect XML</button>
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </table>
+    }
+</div>
+
+@if (_selectedAudit is not null)
+{
+    <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap:16px;">
+        <div class="card">
+            <h3 style="margin:0 0 8px 0; font-size:14px;">
+                Outbound <code>Schedule_MarketDocument</code> (@_selectedAudit.DocumentMrid)
+            </h3>
+            <div style="font-size:11.5px; color:#64748b; margin-bottom:8px;">
+                Endpoint: <span class="mono">@_selectedAudit.TargetEndpoint</span> &bull; SHA-256: <span class="mono">@_selectedAudit.OutboundSha256</span>
+            </div>
+            <div class="xml-box">@_selectedAudit.OutboundXml</div>
+        </div>
+
+        <div class="card">
+            <h3 style="margin:0 0 8px 0; font-size:14px;">
+                Inbound Elia <code>Acknowledgement_MarketDocument</code>
+            </h3>
+            <div style="font-size:11.5px; color:#64748b; margin-bottom:8px;">
+                HTTP @(_selectedAudit.HttpStatusCode?.ToString() ?? "ERR") &bull; Code: <strong>@_selectedAudit.ReasonCode</strong>
+            </div>
+            <div class="xml-box">@(_selectedAudit.InboundXml ?? "(No XML payload returned)")</div>
+        </div>
+    </div>
+}
+
+@code {
+    private List<B2BMessageAudit> _audits = [];
+    private B2BMessageAudit? _selectedAudit;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await LoadAuditsAsync();
+    }
+
+    private async Task LoadAuditsAsync()
+    {
+        using var scope = ScopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<EliaDbContext>();
+        _audits = await db.B2BMessageAudits
+            .AsNoTracking()
+            .OrderByDescending(a => a.SentAtUtc)
+            .Take(50)
+            .ToListAsync();
+
+        _selectedAudit ??= _audits.FirstOrDefault();
+    }
+}

@@ -1,0 +1,88 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: elia-nomination-web
+  namespace: elia-nomination
+  labels:
+    app: elia-nomination-web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: elia-nomination-web
+  template:
+    metadata:
+      labels:
+        app: elia-nomination-web
+    spec:
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: web
+          image: <YOUR_ACR_NAME>.azurecr.io/elia-nomination-web:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+          envFrom:
+            - configMapRef:
+                name: elia-nomination-config
+          env:
+            - name: ConnectionStrings__DefaultConnection
+              valueFrom:
+                secretKeyRef:
+                  name: elia-nomination-secrets
+                  key: DefaultConnection
+            - name: EliaB2B__ClientCertificatePassword
+              valueFrom:
+                secretKeyRef:
+                  name: elia-nomination-secrets
+                  key: ClientCertificatePassword
+            - name: Auth__OperatorPassword
+              valueFrom:
+                secretKeyRef:
+                  name: elia-nomination-secrets
+                  key: OperatorPassword
+          volumeMounts:
+            - name: secrets-store-inline
+              mountPath: "/mnt/secrets-store"
+              readOnly: true
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+      volumes:
+        - name: secrets-store-inline
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: "elia-kv-secrets"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: elia-nomination-svc
+  namespace: elia-nomination
+spec:
+  selector:
+    app: elia-nomination-web
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080

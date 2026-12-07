@@ -1,0 +1,22 @@
+## .NET / Visual Studio / Rider
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+TestResults/
+coverage*.xml
+
+## Secrets & Local Certificates
+*.pfx
+*.key
+!deploy/certs/dev-*.pfx
+appsettings.Local.json
+*.db
+*.db-shm
+*.db-wal
